@@ -1,8 +1,38 @@
 #!/usr/bin/env python
 # vim:fileencoding=utf-8
+from calibre.ebooks.oeb.base import urlnormalize
 from calibre.web.feeds.news import BasicNewsRecipe
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
+
+_LINK_ATTRS = (
+    'href', 'src', 'xlink:href', '{http://www.w3.org/1999/xlink}href',
+    'lowsrc', 'background', 'data', 'classid', 'usemap', 'profile',
+    'longdesc', 'codebase', 'altimg', 'cite', 'action', 'poster',
+    'formaction', 'archive', 'dynsrc',
+)
+
+# 匹配误拼了外层协议头或全角标点前缀的嵌套链接，例如 http://：https%3a//example.com
+_MALFORMED_PREFIX_RE = re.compile(
+    r'^(?:https?(?::|%3a)//)?[^\w/]*(https?)(?::|%3a)(//.+)$',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_url(url):
+    """清洗并校验 URL；若无法通过 Calibre/Python 解析则返回 None。"""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    match = _MALFORMED_PREFIX_RE.match(cleaned)
+    if match:
+        cleaned = f'{match.group(1).lower()}:{match.group(2)}'
+    try:
+        urlparse(cleaned)
+        urlparse(urlnormalize(cleaned))
+    except ValueError:
+        return None
+    return cleaned
 
 class GNN_ACGN(BasicNewsRecipe):
     title          = 'GNN NEWS'
@@ -38,15 +68,34 @@ class GNN_ACGN(BasicNewsRecipe):
         ('手遊', 'https://gnn.gamer.com.tw/index.php?k=4'),
     ]
 
+    @staticmethod
+    def _sanitize_links(soup):
+        """修复或移除非法链接属性，避免 EPUB 输出阶段 url_replacer 解析崩溃。"""
+        for tag in soup.find_all(True):
+            for attr in _LINK_ATTRS:
+                if attr not in tag.attrs:
+                    continue
+                raw = tag.attrs[attr]
+                if isinstance(raw, list):
+                    cleaned_list = [s for s in (_sanitize_url(item) for item in raw) if s is not None]
+                    if cleaned_list:
+                        tag[attr] = cleaned_list
+                    else:
+                        del tag[attr]
+                    continue
+                sanitized = _sanitize_url(raw)
+                if sanitized is None:
+                    del tag[attr]
+                elif sanitized != raw:
+                    tag[attr] = sanitized
+        return soup
+
     def preprocess_html(self, soup):
         # 将懒加载图片的 data-src 转为 Calibre 可识别的 src
         for img in soup.find_all('img'):
             data_src = img.get('data-src')
             if data_src and not img.get('src'):
                 img['src'] = data_src
-            src = img.get('src')
-            if src and src.startswith('//'):
-                img['src'] = 'https:' + src
 
         # 兼容创作大厅 #div_illustration 把原图地址写在父元素 data-src 上的情况
         ill = soup.find(id='div_illustration')
@@ -55,7 +104,16 @@ class GNN_ACGN(BasicNewsRecipe):
                 parent_src = img.parent.get('data-src') if img.parent else None
                 if parent_src:
                     img['src'] = parent_src
-        return soup
+
+        for img in soup.find_all('img'):
+            src = img.get('src')
+            if isinstance(src, str) and src.startswith('//'):
+                img['src'] = 'https:' + src
+
+        return self._sanitize_links(soup)
+
+    def postprocess_html(self, soup, first_fetch):
+        return self._sanitize_links(soup)
 
     # 自定义解析索引页面，提取文章列表
     def parse_index(self):
