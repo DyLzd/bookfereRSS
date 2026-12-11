@@ -2,8 +2,14 @@
 # vim:fileencoding=utf-8
 from calibre.ebooks.oeb.base import urlnormalize
 from calibre.web.feeds.news import BasicNewsRecipe
+import base64
 import re
-from urllib.parse import urljoin, urlparse
+import struct
+import threading
+import unicodedata
+import zlib
+from urllib.parse import quote, urljoin, urlparse
+from urllib.request import Request, urlopen
 
 _LINK_ATTRS = (
     'href', 'src', 'xlink:href', '{http://www.w3.org/1999/xlink}href',
@@ -46,6 +52,828 @@ def _sanitize_url(url):
         return None
     return cleaned
 
+
+# ---------------------------------------------------------------------------
+# 模型/手办文章识别与元信息提取
+# ---------------------------------------------------------------------------
+
+def _nfkc(text):
+    return unicodedata.normalize('NFKC', text or '')
+
+
+# Hpoi 与台湾用词差异较大的作品/系列译名（字形差异 Hpoi 搜索与拼音比对已可自动兼容）
+_TERM_MAP = tuple((_nfkc(a).lower(), _nfkc(b).lower()) for a, b in (
+    ('黏土人', '粘土人'),
+    ('黏土娃', '粘土娃'),
+    ('再販', '再版'),
+    ('賽車女郎', '赛车女皇'),
+    ('英雄聯盟：奧術', '英雄联盟：双城之战'),
+    ('奧術', '双城之战'),
+    ('戀上換裝娃娃', '更衣人偶坠入爱河'),
+    ('惡魔高校', '恶魔高中'),
+    ('鏈鋸人', '电锯人'),
+    ('藥師少女的獨語', '药屋少女的呢喃'),
+    ('勝利女神：妮姬', '胜利女神：新的希望'),
+    ('間諜家家酒', '间谍过家家'),
+    ('航海王', '海贼王'),
+    ('電馭叛客', '赛博朋克'),
+    ('鋼彈', '高达'),
+    ('七龍珠', '龙珠'),
+))
+
+# 厂商别名组：第 1 项为 Hpoi 常用写法
+_MAKER_GROUPS = tuple(tuple(_nfkc(a).lower() for a in group) for group in (
+    ('良笑', 'gsc', 'good smile company', 'good smile', 'goodsmile', 'グッドスマイルカンパニー'),
+    ('max factory', 'maxfactory', 'マックスファクトリー'),
+    ('史克威尔艾尼克斯', 'square enix', 'squareenix', '史克威爾艾尼克斯', 'スクウェア・エニックス'),
+    ('寿屋', '壽屋', 'kotobukiya', 'コトブキヤ'),
+    ('万代', '萬代', 'bandai spirits', 'bandai', '萬代南夢宮', '万代南梦宫', 'tamashii nations'),
+    ('眼镜厂', '眼鏡廠', 'megahouse', 'メガハウス'),
+    ('世嘉', 'sega', 'セガ'),
+    ('taito', 'タイトー'),
+    ('furyu', 'フリュー'),
+    ('alter', 'アルター'),
+    ('aniplex', 'aniplex+'),
+    ('kadokawa', '角川'),
+    ('freeing', 'フリーイング'),
+    ('apex-toys', 'apex toys', 'apex'),
+    ('myethos',),
+    ('blitzway',),
+    ('prime 1 studio', 'prime1studio'),
+    ('wing',),
+    ('union creative', 'unioncreative'),
+    ('quesq', 'ques q'),
+    ('phat!', 'phat'),
+    ('native',),
+    ('insight',),
+    ('hobby max', 'hobbymax'),
+    ('goldenhead+', 'goldenhead'),
+    ('nuke matrix',),
+    ('magi arts',),
+    ('amiami',),
+    ('f:nex', 'fnex'),
+    ('claynel',),
+    ('orcatoys',),
+    ('medicom toy', 'medicom'),
+    ('sentinel', '千值練'),
+    ('threezero',),
+    ('hot toys',),
+))
+
+# 常见手办系列：第 1 项为 Hpoi 常用写法
+_SERIES_GROUPS = tuple((label, tuple(_nfkc(p).lower() for p in patterns)) for label, patterns in (
+    ('POP UP PARADE', ('pop up parade',)),
+    ('粘土人', ('黏土人', '粘土人', 'ねんどろいど', 'nendoroid')),
+    ('粘土娃', ('黏土娃', '粘土娃', 'ねんどろいどどーる')),
+    ('figma', ('figma',)),
+    ('S.H.Figuarts', ('s.h.figuarts', 'shfiguarts')),
+    ('Figuarts ZERO', ('figuarts zero', 'figuartszero')),
+    ('DIGSTA', ('digsta',)),
+    ('Chocopuni', ('chocopuni',)),
+    ('KURIPAN', ('kuripan',)),
+    ('METAL BUILD', ('metal build',)),
+    ('ROBOT魂', ('robot魂',)),
+    ('MASTERLINE', ('masterline',)),
+    ('FORM-ISM', ('form-ism', 'formism')),
+    ('Q posket', ('q posket', 'qposket')),
+    ('BRING ARTS', ('bring arts',)),
+    ('PLAY ARTS', ('play arts',)),
+))
+
+_FIGURE_TAG_RE = re.compile(r'【\s*(?:模型|手辦|手办|公仔|景品|黏土人|粘土人|模型開箱|模型开箱)\s*】')
+_FIGURE_STRONG_WORDS = tuple(_nfkc(w).lower() for w in (
+    '黏土人', '粘土人', '黏土娃', '粘土娃', 'ねんどろいど', 'figma', 'pop up parade',
+    's.h.figuarts', 'figuarts', 'metal build', 'robot魂', '超合金', '比例模型',
+    '完成品模型', '可動模型', '可动模型', '組裝模型', '组装模型', '塑膠模型', '塑胶模型',
+    '塗裝完成品', '涂装完成品', '景品', '手辦', '手办', '公仔', 'chocopuni', 'kuripan', 'digsta',
+))
+_FIGURE_EXCLUDE_WORDS = ('快閃店', '快闪店', '書訊', '书讯', '展覽', '展览', '主題店', '主题店', '專門店', '专门店', '開播', '开播', '上映')
+_PLUSH_WORDS = ('玩偶', '布偶', '公仔')
+_SCALE_STRICT_RE = re.compile(r'(?<![\d/])1\s*/\s*\d{1,2}(?:\.\d)?\s*(?:比例|scale|完成品|可動|可动|塗裝|涂装)', re.IGNORECASE)
+_SCALE_RE = re.compile(r'(?<![\d/.])1\s*/\s*(\d{1,2}(?:\.\d)?)(?![\d/])')
+_TITLE_TAG_PREFIX_RE = re.compile(r'^\s*(?:【[^】]*】\s*)+')
+_TITLE_SUFFIX_RE = re.compile(
+    r'\s*(?:(?:預計|預定|预计|预定|將於|将于)\s*)?(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*(?:\d{1,2}\s*日\s*)?'
+    r'(?:正式)?(?:再販|再贩|販售|贩售|發售|发售|上市|推出|開賣|开卖|登場|登场|預購|预购|出貨|出货|販賣|贩卖).*$'
+)
+_TITLE_TAIL_RE = re.compile(r'\s*(?:開箱介紹|開箱|开箱介绍|开箱|預購開始|预购开始|商品介紹|商品介绍|(?:預計|預定|预计|预定)\s*$)\s*$')
+_SPEC_KEYS = {
+    '商品名稱': 'name', '商品名称': 'name',
+    '作品名稱': 'work', '作品名称': 'work',
+    '分類': 'series', '分类': 'series',
+    '製造商': 'maker', '制造商': 'maker',
+    '販售商': 'seller', '贩售商': 'seller',
+    '商品規格': 'spec', '商品规格': 'spec',
+}
+_SPEC_TEXT_RE = re.compile(r'(商品名稱|商品名称|作品名稱|作品名称|分類|分类|製造商|制造商|販售商|贩售商|商品規格|商品规格)\s*[：:]\s*([^\n]{1,80})')
+_PRODUCT_QUOTE_RE = re.compile(r'「([^」]{2,60})」\s*商品介[紹绍]')
+_GENERIC_PRODUCT_WORDS = tuple(_nfkc(w).lower() for w in (
+    '完成品模型', '可動模型', '可动模型', '塑膠模型', '塑胶模型', '組裝模型', '组装模型', '比例模型',
+    '橡膠公仔', '橡胶公仔', '塗裝完成品', '涂装完成品', '完成品', '模型', '景品', '玩偶', '公仔',
+    '開箱介紹', '開箱', '介紹', '再販', '再版', 'ver.', 'version', 'l size', 'xl size',
+))
+_STOP_TOKENS = {'ver', 'version', 'sp', 'the', 'of', 'and', 'ban', 'size', 'l', 'xl', 'plus'}
+
+_CJK_CHAR_RE = re.compile(r'([\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff])')
+_TOKEN_RE = re.compile(r'[a-z0-9]+')
+_DECODER_LOCK = threading.Lock()
+_DECODER = []
+
+
+def _norm(text):
+    """NFKC + 小写 + Hpoi 译名映射，用于检索与比对。"""
+    text = _nfkc(text).lower()
+    for src, dst in _TERM_MAP:
+        if src in text:
+            text = text.replace(src, dst)
+    return text
+
+
+def _romanize(text):
+    with _DECODER_LOCK:
+        if not _DECODER:
+            try:
+                from calibre.ebooks.unihandecode import Unihandecoder
+                _DECODER.append(Unihandecoder(lang='zh'))
+            except Exception:
+                _DECODER.append(None)
+    decoder = _DECODER[0]
+    if decoder is None:
+        return text
+    try:
+        return decoder.decode(text)
+    except Exception:
+        return text
+
+
+def _tokens(text):
+    """把繁/简中文统一转为拼音音节，与英数字一起切分成可比较的 token。"""
+    spaced = _CJK_CHAR_RE.sub(r' \1 ', _norm(text))
+    return _TOKEN_RE.findall(_romanize(spaced).lower())
+
+
+def _alias_in(text, alias):
+    if re.fullmatch(r'[a-z0-9 .+:!\-]+', alias):
+        return re.search(r'(?<![a-z0-9])' + re.escape(alias) + r'(?![a-z0-9])', text) is not None
+    return alias in text
+
+
+def _find_maker_groups(text):
+    norm = _norm(text)
+    found = []
+    for group in _MAKER_GROUPS:
+        for alias in group:
+            if _alias_in(norm, alias):
+                found.append((group, alias))
+                break
+    return found
+
+
+def _detect_series(text):
+    norm = _norm(text)
+    return {label for label, patterns in _SERIES_GROUPS if any(p in norm for p in patterns)}
+
+
+def _extract_article_title(soup):
+    title = ''
+    if soup.title and soup.title.string:
+        title = soup.title.string
+    elif soup.title:
+        title = soup.title.get_text(' ', strip=True)
+    title = re.sub(r'\s*-\s*[^-]*的創作\s*-\s*巴哈姆特\s*$', '', title or '')
+    title = re.sub(r'\s*-\s*巴哈姆特\s*$', '', title).strip()
+    if not title:
+        for sel in (('div', {'class': 'article-header'}), ('div', {'class': 'GN-lbox3'})):
+            box = soup.find(*sel)
+            heading = box.find(['h1', 'h2']) if box else None
+            if heading:
+                title = heading.get_text(' ', strip=True)
+                break
+    return _nfkc(title).strip()
+
+
+def _body_text(soup):
+    body = soup.body or soup
+    return _nfkc(body.get_text('\n', strip=True))
+
+
+def _is_figure_article(title, body_text=''):
+    norm_title = _nfkc(title).lower()
+    if _FIGURE_TAG_RE.search(title):
+        return True
+    if not any(w in norm_title for w in _FIGURE_EXCLUDE_WORDS):
+        if any(w in norm_title for w in _FIGURE_STRONG_WORDS):
+            return True
+        if _SCALE_STRICT_RE.search(norm_title):
+            return True
+        if any(w in norm_title for w in _PLUSH_WORDS) and _find_maker_groups(norm_title[:40]):
+            return True
+    if '原型製作' in body_text or '原型制作' in body_text:
+        if any(k in body_text for k in ('製造商', '制造商', '商品規格', '商品规格', '販售商', '贩售商')):
+            return True
+    return False
+
+
+def _parse_spec(soup, body_text):
+    spec = {}
+    for tr in soup.find_all('tr'):
+        cells = tr.find_all(['td', 'th'])
+        if len(cells) < 2:
+            continue
+        key = re.sub(r'[\s:：*]', '', _nfkc(cells[0].get_text(' ', strip=True)))
+        field = _SPEC_KEYS.get(key)
+        if field and field not in spec:
+            value = _nfkc(cells[1].get_text(' ', strip=True)).strip(' *')
+            if value:
+                spec[field] = value
+    for key, value in _SPEC_TEXT_RE.findall(body_text):
+        field = _SPEC_KEYS.get(key)
+        if field and field not in spec:
+            spec[field] = value.strip(' *')
+    return spec
+
+
+def _clean_product(text):
+    cleaned = _nfkc(text).replace('【', ' ').replace('】', ' ')
+    cleaned = _SCALE_RE.sub(' ', cleaned)
+    lowered = cleaned.lower()
+    for _label, patterns in _SERIES_GROUPS:
+        for pattern in patterns:
+            lowered = lowered.replace(pattern, ' ')
+    for word in _GENERIC_PRODUCT_WORDS:
+        lowered = lowered.replace(word, ' ')
+    lowered = re.sub(r'(?<![a-z0-9])(?:ver|sp|plus)(?![a-z0-9])', ' ', lowered)
+    lowered = re.sub(r'[／/&、,，()（）\[\]「」]+', ' ', lowered)
+    return re.sub(r'\s+', ' ', lowered).strip()
+
+
+def _parse_figure_info(title, soup, body_text):
+    core = _TITLE_TAG_PREFIX_RE.sub('', _nfkc(title))
+    core = _TITLE_SUFFIX_RE.sub('', core)
+    core = _TITLE_TAIL_RE.sub('', core)
+    core = re.sub(r'\s+', ' ', core.replace('【', ' ').replace('】', ' ')).strip()
+
+    maker_raw, work, product = '', '', core
+    m = re.match(r'^(.*?)《([^》]+)》(.*)$', core)
+    if m:
+        maker_raw, work, product = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        if len(maker_raw) > 30:
+            maker_raw = ''
+    else:
+        lowered = core.lower()
+        hits = sorted((lowered.find(alias), alias) for _g, alias in _find_maker_groups(core[:30]) if alias in lowered)
+        if hits and 0 <= hits[0][0] <= 2:
+            idx, alias = hits[0]
+            maker_raw = core[:idx + len(alias)].strip()
+            product = core[idx + len(alias):].strip()
+
+    spec = _parse_spec(soup, body_text)
+    quoted = _PRODUCT_QUOTE_RE.search(body_text)
+    extra_product = quoted.group(1) if quoted else ''
+    if not work and spec.get('work'):
+        work = spec['work']
+
+    series_text = ' '.join([title, spec.get('series', ''), extra_product])
+    series = _detect_series(series_text)
+    series_label = next((label for label, _p in _SERIES_GROUPS if label in series), '')
+
+    scale_match = _SCALE_RE.search(' '.join([title, extra_product, spec.get('spec', ''), body_text[:1500]]))
+    scale = '1/' + scale_match.group(1) if scale_match else ''
+
+    title_makers = _find_maker_groups(' '.join([maker_raw, spec.get('maker', '')]))
+    body_makers = _find_maker_groups(' '.join([spec.get('seller', ''), body_text[:1200]]))
+    title_groups = [g for g, _a in title_makers]
+    extra_makers = [(g, a) for g, a in body_makers if g not in title_groups]
+
+    core_text = _clean_product(spec['name']) if spec.get('name') else ''
+    if not core_text:
+        core_text = _clean_product(product)
+    extra_text = ' '.join(filter(None, [_clean_product(product), _clean_product(extra_product)]))
+    article_text = ' '.join([title, extra_product] + [v for v in spec.values()])
+
+    return {
+        'title': title,
+        'maker_raw': maker_raw,
+        'maker_groups': title_groups,
+        'extra_makers': extra_makers,
+        'work': work,
+        'work_hpoi': _norm(work)[:24].strip(),
+        'product': product,
+        'core_text': core_text,
+        'core_tokens': list(dict.fromkeys(_tokens(core_text))),
+        'extra_tokens': list(dict.fromkeys(_tokens(extra_text))),
+        'work_tokens': list(dict.fromkeys(_tokens(work))),
+        'article_tokens': set(_tokens(article_text)),
+        'series': series,
+        'series_label': series_label,
+        'scale': scale,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 首图保留与多余图片裁剪
+# ---------------------------------------------------------------------------
+
+_NON_CONTENT_IMG_RE = re.compile(
+    r'(avatar2?\.bahamut|/bit\.gif|/none\.gif|loading|/icon/|forum/icons?/|emoji|sticker|creationcover|/noface)',
+    re.IGNORECASE,
+)
+_PLACEHOLDER_IMG_RE = re.compile(r'(/bit\.gif|/none\.gif|loading|data:image/gif)', re.IGNORECASE)
+
+
+def _classes(tag):
+    value = tag.get('class') or []
+    return value.split() if isinstance(value, str) else list(value)
+
+
+def _in_content(img):
+    in_content = False
+    for parent in img.parents:
+        if getattr(parent, 'name', None) is None:
+            continue
+        classes = _classes(parent)
+        if 'article-header' in classes:
+            return False
+        if 'GN-lbox3' in classes or 'MSG-list8C' in classes or parent.get('id') in ('div_illustration', 'article_content'):
+            in_content = True
+    return in_content
+
+
+def _is_content_img(img):
+    src = img.get('src') or ''
+    if not isinstance(src, str) or not src.strip() or _NON_CONTENT_IMG_RE.search(src):
+        return False
+    for dim in ('width', 'height'):
+        value = str(img.get(dim) or '').strip().rstrip('px')
+        if value.isdigit() and int(value) <= 40:
+            return False
+    return True
+
+
+def _trim_figure_images(soup):
+    """仅保留正文中的第 1 张商品图，返回删除的图片数量。"""
+    imgs = [img for img in soup.find_all('img') if _is_content_img(img)]
+    content_imgs = [img for img in imgs if _in_content(img)]
+    if not content_imgs:
+        content_imgs = [img for img in imgs if not any('article-header' in _classes(p) for p in img.parents if getattr(p, 'name', None))]
+    removed = 0
+    for img in content_imgs[1:]:
+        parent = img.parent
+        img.decompose()
+        removed += 1
+        if parent is not None and parent.name == 'a' and not parent.get_text(strip=True) and not parent.find('img'):
+            parent.decompose()
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Hpoi 检索与候选打分
+# ---------------------------------------------------------------------------
+
+_HPOI_BASE = 'https://www.hpoi.net'
+_HPOI_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+}
+_HPOI_TIMEOUT = 8
+_HPOI_MAX_REQUESTS = 80
+_HPOI_MAX_FAILURES = 3
+_HPOI_LOCK = threading.Lock()
+_HPOI_CACHE = {}
+_HPOI_STATE = {'requests': 0, 'failures': 0}
+_HPOI_MIN_RECALL = 0.75
+_HPOI_MIN_SCORE = 8.0
+
+
+def _hpoi_search_url(keyword, limit=200):
+    kw = re.sub(r'\s+', ' ', keyword or '').strip()
+    while kw:
+        url = f'{_HPOI_BASE}/search?keyword={quote(kw)}'
+        if len(url) <= limit:
+            return url
+        kw = kw[:-1].rstrip()
+    return _HPOI_BASE + '/'
+
+
+def _parse_hpoi_cards(html):
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, 'html.parser')
+    cards = []
+    for li in soup.select('li.media'):
+        link = li.select_one('h4 a[href]')
+        if not link:
+            continue
+        m = re.search(r'hobby/(\d+)', link.get('href', ''))
+        if not m:
+            continue
+        desc = li.select_one('p.list-item-detail')
+        cards.append({
+            'id': m.group(1),
+            'title': link.get_text(' ', strip=True),
+            'tags': [s.get_text(' ', strip=True) for s in li.select('span.label-tag')],
+            'desc': desc.get_text(' ', strip=True) if desc else '',
+        })
+        if len(cards) >= 30:
+            break
+    return cards
+
+
+def _hpoi_fetch(query):
+    req = Request(_hpoi_search_url(query, limit=600), headers=_HPOI_HEADERS)
+    with urlopen(req, timeout=_HPOI_TIMEOUT) as resp:
+        html = resp.read(1500000).decode('utf-8', 'replace')
+    return _parse_hpoi_cards(html)
+
+
+def _hpoi_search(query):
+    """带缓存、请求预算与熔断的 Hpoi 搜索；网络不可用时返回 None。"""
+    with _HPOI_LOCK:
+        if query in _HPOI_CACHE:
+            return _HPOI_CACHE[query]
+        if _HPOI_STATE['failures'] >= _HPOI_MAX_FAILURES or _HPOI_STATE['requests'] >= _HPOI_MAX_REQUESTS:
+            return None
+        _HPOI_STATE['requests'] += 1
+    try:
+        cards = _hpoi_fetch(query)
+    except Exception:
+        with _HPOI_LOCK:
+            _HPOI_STATE['failures'] += 1
+        return None
+    with _HPOI_LOCK:
+        _HPOI_STATE['failures'] = 0
+        _HPOI_CACHE[query] = cards
+    return cards
+
+
+def _recall(needles, haystack):
+    needles = set(needles)
+    return len(needles & haystack) / len(needles) if needles else 0.0
+
+
+def _score_hpoi_card(info, card, rank):
+    tag_text = ' '.join(card['tags'])
+    title_tokens = _tokens(card['title'])
+    meta_tokens = set(title_tokens) | set(_tokens(tag_text))
+    core_recall = _recall(info['core_tokens'], meta_tokens)
+    score = 6.0 * core_recall
+    score += 1.0 * _recall(info['extra_tokens'], meta_tokens)
+    work_recall = _recall(info['work_tokens'], meta_tokens)
+    score += 1.5 * work_recall
+
+    prec_tokens = [t for t in title_tokens if not t.isdigit() and t not in _STOP_TOKENS]
+    if prec_tokens:
+        score += 2.0 * sum(1 for t in prec_tokens if t in info['article_tokens']) / len(prec_tokens)
+
+    corroborated = work_recall >= 0.5
+    cand_series = _detect_series(card['title'] + ' ' + tag_text)
+    if info['series']:
+        if info['series'] & cand_series:
+            score += 2.0
+            corroborated = True
+        elif cand_series:
+            score -= 3.0
+    elif cand_series:
+        score -= 0.5
+
+    cand_norm = _norm(card['title'] + ' ' + tag_text)
+    if any(any(_alias_in(cand_norm, a) for a in group) for group in info['maker_groups']):
+        score += 1.5
+        corroborated = True
+    extra_hits = sum(1 for group, _a in info['extra_makers'] if any(_alias_in(cand_norm, a) for a in group))
+    score += min(extra_hits, 2) * 1.0
+
+    if info['scale']:
+        cand_scales = {'1/' + s for s in _SCALE_RE.findall(_nfkc(card['title'] + ' ' + card['desc']))}
+        if info['scale'] in cand_scales:
+            score += 2.0
+            corroborated = True
+        elif cand_scales:
+            score -= 1.5
+
+    score += max(0.0, 0.6 * (1 - rank / 10.0))
+    return {'score': score, 'recall': core_recall, 'corroborated': corroborated, 'card': card}
+
+
+def _accept_hpoi(result, info):
+    if result is None or result['recall'] < _HPOI_MIN_RECALL or result['score'] < _HPOI_MIN_SCORE:
+        return False
+    if len(info['core_tokens']) <= 1 and not result['corroborated']:
+        return False
+    return True
+
+
+def _build_hpoi_queries(info):
+    core = _norm(info['core_text'])
+    queries = []
+    if len(info['core_tokens']) <= 1 and len(core) <= 4:
+        parts = [info['maker_raw']] + [alias for _g, alias in info['extra_makers'][:1]]
+        if not info['extra_makers']:
+            parts.append(info['work_hpoi'])
+        parts.append(core)
+    else:
+        parts = [info['series_label'] or info['work_hpoi'], core]
+    queries.append(' '.join(p for p in parts if p))
+    maker_hpoi = info['maker_groups'][0][0] if info['maker_groups'] else ''
+    broad = ' '.join(p for p in (maker_hpoi, info['work_hpoi'] or core) if p)
+    if broad:
+        queries.append(broad)
+    return [q for q in dict.fromkeys(re.sub(r'\s+', ' ', q).strip() for q in queries) if q]
+
+
+def _match_hpoi(info, lookup=True):
+    """返回 {'kind': 'item'|'search', 'url': ..., 'label': ...}。"""
+    queries = _build_hpoi_queries(info)
+    fallback = queries[0] if queries else (info['core_text'] or info['title'])
+    best = None
+    if lookup and info['core_tokens']:
+        for query in queries[:2]:
+            cards = _hpoi_search(query)
+            if cards is None:
+                break
+            for rank, card in enumerate(cards):
+                result = _score_hpoi_card(info, card, rank)
+                if best is None or result['score'] > best['score']:
+                    best = result
+            if _accept_hpoi(best, info):
+                break
+    if _accept_hpoi(best, info):
+        card = best['card']
+        return {'kind': 'item', 'url': f"{_HPOI_BASE}/hobby/{card['id']}", 'label': card['title'], 'score': best['score']}
+    return {'kind': 'search', 'url': _hpoi_search_url(fallback), 'label': fallback, 'score': best['score'] if best else 0.0}
+
+
+# ---------------------------------------------------------------------------
+# 纯 Python QR Code 编码（Byte 模式 / 纠错等级 M / Version 1~10）与 PNG 输出
+# ---------------------------------------------------------------------------
+
+# version: (总码字数, 每块纠错码字数, 块数)
+_QR_M_TABLE = {
+    1: (26, 10, 1), 2: (44, 16, 1), 3: (70, 26, 1), 4: (100, 18, 2), 5: (134, 24, 2),
+    6: (172, 16, 4), 7: (196, 18, 4), 8: (242, 22, 4), 9: (292, 22, 5), 10: (346, 26, 5),
+}
+_QR_ALIGN = {
+    1: (), 2: (6, 18), 3: (6, 22), 4: (6, 26), 5: (6, 30),
+    6: (6, 34), 7: (6, 22, 38), 8: (6, 24, 42), 9: (6, 26, 46), 10: (6, 28, 50),
+}
+_QR_MASKS = (
+    lambda x, y: (x + y) % 2 == 0,
+    lambda x, y: y % 2 == 0,
+    lambda x, y: x % 3 == 0,
+    lambda x, y: (x + y) % 3 == 0,
+    lambda x, y: (x // 3 + y // 2) % 2 == 0,
+    lambda x, y: x * y % 2 + x * y % 3 == 0,
+    lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+    lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+)
+
+
+def _gf_mul(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_divisor(degree):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 0x02)
+    return result
+
+
+def _rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def _qr_codewords(payload):
+    for version in range(1, 11):
+        total, ecc_len, num_blocks = _QR_M_TABLE[version]
+        data_len = total - ecc_len * num_blocks
+        cc_bits = 8 if version <= 9 else 16
+        if 4 + cc_bits + 8 * len(payload) <= data_len * 8:
+            break
+    else:
+        raise ValueError('QR payload too long')
+
+    bits = []
+
+    def put(value, n):
+        bits.extend((value >> i) & 1 for i in range(n - 1, -1, -1))
+
+    put(0b0100, 4)
+    put(len(payload), cc_bits)
+    for b in payload:
+        put(b, 8)
+    capacity = data_len * 8
+    put(0, min(4, capacity - len(bits)))
+    put(0, (-len(bits)) % 8)
+    data = [int(''.join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(data) < data_len:
+        data.append(pad)
+        pad ^= 0xEC ^ 0x11
+
+    short_len = total // num_blocks
+    num_short = num_blocks - total % num_blocks
+    divisor = _rs_divisor(ecc_len)
+    blocks, k = [], 0
+    for i in range(num_blocks):
+        size = short_len - ecc_len + (0 if i < num_short else 1)
+        block = data[k:k + size]
+        k += size
+        ecc = _rs_remainder(block, divisor)
+        if i < num_short:
+            block = block + [0]
+        blocks.append(block + ecc)
+    result = []
+    for i in range(len(blocks[0])):
+        for j, block in enumerate(blocks):
+            if i != short_len - ecc_len or j >= num_short:
+                result.append(block[i])
+    return version, result
+
+
+def _qr_format_bits(mask):
+    data = (0b00 << 3) | mask  # 纠错等级 M 的格式位为 00
+    rem = data
+    for _ in range(10):
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def _qr_version_bits(version):
+    rem = version
+    for _ in range(12):
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+    return (version << 12) | rem
+
+
+def _qr_matrix(text):
+    version, codewords = _qr_codewords(text.encode('utf-8'))
+    size = version * 4 + 17
+    modules = [[False] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def setf(x, y, dark):
+        modules[y][x] = dark
+        func[y][x] = True
+
+    for i in range(size):
+        setf(6, i, i % 2 == 0)
+        setf(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    setf(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    align = _QR_ALIGN[version]
+    n = len(align)
+    for i in range(n):
+        for j in range(n):
+            if (i == 0 and j == 0) or (i == 0 and j == n - 1) or (i == n - 1 and j == 0):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    setf(align[i] + dx, align[j] + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(mask):
+        bits = _qr_format_bits(mask)
+        bit = lambda i: (bits >> i) & 1 == 1
+        for i in range(6):
+            setf(8, i, bit(i))
+        setf(8, 7, bit(6))
+        setf(8, 8, bit(7))
+        setf(7, 8, bit(8))
+        for i in range(9, 15):
+            setf(14 - i, 8, bit(i))
+        for i in range(8):
+            setf(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            setf(8, size - 15 + i, bit(i))
+        setf(8, size - 8, True)
+
+    draw_format(0)
+    if version >= 7:
+        vbits = _qr_version_bits(version)
+        for i in range(18):
+            dark = (vbits >> i) & 1 == 1
+            a, b = size - 11 + i % 3, i // 3
+            setf(a, b, dark)
+            setf(b, a, dark)
+
+    i, total_bits = 0, len(codewords) * 8
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                upward = ((right + 1) & 2) == 0
+                y = size - 1 - vert if upward else vert
+                if not func[y][x] and i < total_bits:
+                    modules[y][x] = (codewords[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+
+    def apply_mask(mask):
+        fn = _QR_MASKS[mask]
+        for y in range(size):
+            row, frow = modules[y], func[y]
+            for x in range(size):
+                if not frow[x] and fn(x, y):
+                    row[x] = not row[x]
+
+    best_mask, best_penalty = 0, None
+    for mask in range(8):
+        apply_mask(mask)
+        draw_format(mask)
+        penalty = _qr_penalty(modules)
+        if best_penalty is None or penalty < best_penalty:
+            best_mask, best_penalty = mask, penalty
+        apply_mask(mask)
+    apply_mask(best_mask)
+    draw_format(best_mask)
+    return modules
+
+
+def _qr_penalty(modules):
+    size = len(modules)
+    score = 0
+    lines = [list(row) for row in modules] + [list(col) for col in zip(*modules)]
+    for line in lines:
+        run_color, run_len = line[0], 1
+        for value in line[1:]:
+            if value == run_color:
+                run_len += 1
+            else:
+                if run_len >= 5:
+                    score += 3 + run_len - 5
+                run_color, run_len = value, 1
+        if run_len >= 5:
+            score += 3 + run_len - 5
+        text = ''.join('1' if v else '0' for v in line)
+        for pattern in ('10111010000', '00001011101'):
+            start = text.find(pattern)
+            while start != -1:
+                score += 40
+                start = text.find(pattern, start + 1)
+    for y in range(size - 1):
+        for x in range(size - 1):
+            c = modules[y][x]
+            if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(1 for v in row if v) for row in modules)
+    total = size * size
+    score += ((abs(dark * 20 - total * 10) + total - 1) // total - 1) * 10
+    return score
+
+
+def _qr_png(text, target=264, border=4):
+    """生成 1-bit 灰度 PNG（黑白无损、通常 < 1KB），返回 (png_bytes, 像素边长)。"""
+    matrix = _qr_matrix(text)
+    n = len(matrix)
+    scale = max(4, target // (n + 2 * border))
+    dim = (n + 2 * border) * scale
+    raw = bytearray()
+    for my in range(-border, n + border):
+        line = bytearray([0])
+        acc = nbits = 0
+        for mx in range(-border, n + border):
+            dark = 0 <= my < n and 0 <= mx < n and matrix[my][mx]
+            for _ in range(scale):
+                acc = (acc << 1) | (0 if dark else 1)
+                nbits += 1
+                if nbits == 8:
+                    line.append(acc)
+                    acc = nbits = 0
+        if nbits:
+            line.append(acc << (8 - nbits))
+        raw.extend(bytes(line) * scale)
+
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    png = (b'\x89PNG\r\n\x1a\n'
+           + chunk(b'IHDR', struct.pack('>IIBBBBB', dim, dim, 1, 0, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(bytes(raw), 9))
+           + chunk(b'IEND', b''))
+    return png, dim
+
+
 class GNN_ACGN(BasicNewsRecipe):
     title          = 'GNN NEWS'
     language       = 'zh' # 语言
@@ -61,6 +889,10 @@ class GNN_ACGN(BasicNewsRecipe):
     scale_news_images_to_device = False
     scale_news_images = (800, 1000)
     compress_news_images_max_size = 35 # 单张图片压缩上限 35KB
+
+    # 模型/手办文章仅保留首图，并附 Hpoi 二维码
+    trim_figure_images = True
+    hpoi_lookup = True
 
     # 同时保留 GNN 官方新闻与创作大厅投稿（新版 artwork.php / 旧版 creationDetail.php）正文
     keep_only_tags = [
@@ -81,6 +913,8 @@ class GNN_ACGN(BasicNewsRecipe):
         ('動漫畫', 'https://gnn.gamer.com.tw/index.php?k=5'),
         ('手遊', 'https://gnn.gamer.com.tw/index.php?k=4'),
     ]
+
+    _FIGURE_MARK = 'data-gnn-figure-removed'
 
     @staticmethod
     def _sanitize_links(soup):
@@ -108,7 +942,8 @@ class GNN_ACGN(BasicNewsRecipe):
         # 将懒加载图片的 data-src 转为 Calibre 可识别的 src
         for img in soup.find_all('img'):
             data_src = img.get('data-src')
-            if data_src and not img.get('src'):
+            src = img.get('src')
+            if data_src and (not src or (isinstance(src, str) and _PLACEHOLDER_IMG_RE.search(src))):
                 img['src'] = data_src
 
         # 兼容创作大厅 #div_illustration 把原图地址写在父元素 data-src 上的情况
@@ -124,10 +959,77 @@ class GNN_ACGN(BasicNewsRecipe):
             if isinstance(src, str) and src.startswith('//'):
                 img['src'] = 'https:' + src
 
-        return self._sanitize_links(soup)
+        soup = self._sanitize_links(soup)
+
+        if self.trim_figure_images:
+            try:
+                title = _extract_article_title(soup)
+                if _is_figure_article(title, _body_text(soup)):
+                    removed = _trim_figure_images(soup)
+                    anchor = soup.body or soup.find(True)
+                    if anchor is not None:
+                        anchor[self._FIGURE_MARK] = str(removed)
+                    self.log('Figure article trimmed (%d extra images removed): %s' % (removed, title))
+            except Exception:
+                self.log.exception('Failed to trim figure article images')
+        return soup
 
     def postprocess_html(self, soup, first_fetch):
-        return self._sanitize_links(soup)
+        soup = self._sanitize_links(soup)
+        anchor = soup.body or soup.find(True)
+        if anchor is not None and anchor.get(self._FIGURE_MARK) is not None:
+            removed = anchor.get(self._FIGURE_MARK)
+            del anchor[self._FIGURE_MARK]
+            if first_fetch:
+                try:
+                    self._append_hpoi_card(soup, int(removed))
+                except Exception:
+                    self.log.exception('Failed to append Hpoi QR card')
+        return soup
+
+    def _append_hpoi_card(self, soup, removed):
+        title = _extract_article_title(soup)
+        info = _parse_figure_info(title, soup, _body_text(soup))
+        match = _match_hpoi(info, lookup=self.hpoi_lookup)
+        self.log('Hpoi %s match (score %.1f): %s -> %s' % (match['kind'], match['score'], title, match['url']))
+        png, dim = _qr_png(match['url'])
+        data_uri = 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+
+        def para(text=None, style='font-size: 0.85em; margin: 0.3em 0;'):
+            p = soup.new_tag('p')
+            p['style'] = style
+            if text:
+                p.append(text)
+            return p
+
+        card = soup.new_tag('div')
+        card['class'] = 'gnn-hpoi-card'
+        card['style'] = 'margin-top: 1.2em; padding-top: 0.8em; border-top: 1px solid #999; text-align: center;'
+        if removed > 0:
+            card.append(para('已精简本文其余 %d 张商品图，可用手机扫码前往 Hpoi 查看完整图集' % removed, 'font-size: 0.9em; margin: 0.3em 0;'))
+        else:
+            card.append(para('可用手机扫码前往 Hpoi 查看完整图集与商品资料', 'font-size: 0.9em; margin: 0.3em 0;'))
+        label = para()
+        strong = soup.new_tag('strong')
+        strong.append('Hpoi 匹配条目：' if match['kind'] == 'item' else 'Hpoi 搜索：')
+        label.append(strong)
+        label.append(match['label'])
+        card.append(label)
+        img_p = para(style='margin: 0.6em 0;')
+        img = soup.new_tag('img')
+        img['src'] = data_uri
+        img['alt'] = 'Hpoi 二维码'
+        img['width'] = str(dim)
+        img['height'] = str(dim)
+        img_p.append(img)
+        card.append(img_p)
+        link_p = para(style='font-size: 0.8em; word-break: break-all; margin: 0.3em 0;')
+        link = soup.new_tag('a')
+        link['href'] = match['url']
+        link.append(match['url'])
+        link_p.append(link)
+        card.append(link_p)
+        (soup.body or soup).append(card)
 
     # 自定义解析索引页面，提取文章列表
     def parse_index(self):
