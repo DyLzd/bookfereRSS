@@ -3,6 +3,7 @@
 from calibre.ebooks.oeb.base import urlnormalize
 from calibre.web.feeds.news import BasicNewsRecipe
 import base64
+from datetime import datetime, timedelta, timezone
 import re
 import struct
 import threading
@@ -24,6 +25,20 @@ _MALFORMED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _GNN_SN_RE = re.compile(r'(?:^|&)sn=(\d+)(?:&|$)')
+_GNN_DATE_RE = re.compile(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日')
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_NO_ARTICLES_MARKER = '[GNN_NO_ARTICLES_TODAY]'
+
+
+def _parse_gnn_month_day(text):
+    """从 GNN 列表页日期栏（如 '12 月 20 日 加入 Google 偏好來源'）提取 (月, 日)。"""
+    match = _GNN_DATE_RE.search(unicodedata.normalize('NFKC', text or ''))
+    if not match:
+        return None
+    month, day = int(match.group(1)), int(match.group(2))
+    if 1 <= month <= 12 and 1 <= day <= 31:
+        return (month, day)
+    return None
 
 
 def _canonicalize_article_url(feed_url, href):
@@ -879,16 +894,18 @@ class GNN_ACGN(BasicNewsRecipe):
     language       = 'zh' # 语言
     encoding       = 'utf-8' # 编码
     oldest_article = 1
-    max_articles_per_feed = 22
+    max_articles_per_feed = 50
     ignore_duplicate_articles = {'url', 'title'} # 跨栏目去重（保留先出现的栏目，不回补旧闻）
     remove_empty_feeds = True
     auto_cleanup   = False # 关闭自动清理，避免误杀多图少字的手办模型投稿
+    target_date    = None  # 默认 None 表示按 UTC+8 当天自然日过滤（测试可指定 datetime.date）
 
-    # 图片缩放与体积控制（适配 Kindle 25MB 邮箱推送上限）
+    # 图片轻微压缩与缩放（匹配 Kindle 1264x1696 分辨率，配合去重与手办精简稳控在 25MB 上限内）
     compress_news_images = True
     scale_news_images_to_device = False
-    scale_news_images = (800, 1000)
-    compress_news_images_max_size = 35 # 单张图片压缩上限 35KB
+    scale_news_images = (1264, 1696)
+    compress_news_images_max_size = None
+    compress_news_images_auto_size = 4
 
     # 模型/手办文章仅保留首图，并附 Hpoi 二维码
     trim_figure_images = True
@@ -1031,30 +1048,70 @@ class GNN_ACGN(BasicNewsRecipe):
         card.append(link_p)
         (soup.body or soup).append(card)
 
-    # 自定义解析索引页面，提取文章列表
+    @staticmethod
+    def _extract_card_link(card):
+        """从单条 GNN 新闻卡片 (div.GN-lbox2B) 提取标题与链接。"""
+        h1 = card.find('h1', class_='GN-lbox2D')
+        if h1 is not None:
+            link = h1.find('a', href=re.compile(r'detail\.php\?sn=\d+'))
+            if link is not None:
+                title = link.get_text().strip()
+                if title and title != '繼續閱讀':
+                    return title, link['href']
+        for link in card.find_all('a', href=re.compile(r'detail\.php\?sn=\d+')):
+            title = link.get_text().strip()
+            if title and title != '繼續閱讀':
+                return title, link['href']
+        return None, None
+
+    # 自定义解析索引页面，按 UTC+8 当天自然日提取文章列表
     def parse_index(self):
+        target = self.target_date or datetime.now(_TAIPEI_TZ).date()
+        target_md = (target.month, target.day)
         feeds_data = []
+        parsed_any_date_header = False
+
         for feed_title, feed_url in self.feeds:
             soup = self.index_to_soup(feed_url)
+            box = soup.find('div', class_='GN-lbox2')
             articles = []
-            
-            # 查找文章链接（根据页面结构，文章链接在 <a> 标签中，href 匹配 detail.php?sn=数字）
             seen = set()
-            for link in soup.find_all('a', href=re.compile(r'detail\.php\?sn=\d+')):
-                title = link.get_text().strip()
-                if not title or title == '繼續閱讀':
-                    continue
 
-                url = _canonicalize_article_url(feed_url, link['href'])
-                if url in seen:
-                    continue
-                seen.add(url)
+            if box is not None:
+                current_md = None
+                for child in box.children:
+                    tag_name = getattr(child, 'name', None)
+                    if not tag_name:
+                        continue
+                    classes = child.get('class') or []
+                    if tag_name == 'p' and 'GN-lbox2A' in classes:
+                        md = _parse_gnn_month_day(child.get_text(' ', strip=True))
+                        if md is not None:
+                            parsed_any_date_header = True
+                        current_md = md
+                    elif tag_name == 'div' and 'GN-lbox2B' in classes:
+                        if current_md != target_md:
+                            continue
+                        title, href = self._extract_card_link(child)
+                        if not title or not href:
+                            continue
+                        url = _canonicalize_article_url(feed_url, href)
+                        if url in seen:
+                            continue
+                        seen.add(url)
+                        articles.append({
+                            'title': title,
+                            'url': url,
+                        })
 
-                articles.append({
-                    'title': title,
-                    'url': url,
-                })
-            
-            feeds_data.append((feed_title, articles))
-        
+            self.log('Feed %s (%s UTC+8): %d articles' % (feed_title, target.isoformat(), len(articles)))
+            if articles:
+                feeds_data.append((feed_title, articles))
+
+        if not feeds_data:
+            if parsed_any_date_header:
+                self.log('%s No articles published on %s (UTC+8)' % (_NO_ARTICLES_MARKER, target.isoformat()))
+            else:
+                self.log.warning('Could not locate GNN date headers (div.GN-lbox2 / p.GN-lbox2A); page structure may have changed')
+
         return feeds_data
