@@ -158,6 +158,7 @@ jobs:
       - name: Sending Ebook
         if: ${{ success() && steps.convert.outputs.has_ebooks == 'true' }}
         run: |
+          send_failed=0
           while read -d '' ebook_path; do
             filename="$(basename "$ebook_path")"
             title="${filename%.*}"
@@ -167,13 +168,30 @@ jobs:
               continue
             fi
             echo "Sending: \"$filename\""
-            calibre-smtp -a "$ebook_path" -r "$relay" --port="$port" \
-              -e "${encrypt^^}" -u "$from" -p "$secret" -s "$title" \
-              "$from" "$to" "Deliver \"${title}\""
+            sent=0
+            for attempt in 1 2 3; do
+              if calibre-smtp -a "$ebook_path" -r "$relay" --port="$port" \
+                -e "${encrypt^^}" -u "$from" -p "$secret" -s "$title" \
+                "$from" "$to" "Deliver \"${title}\""; then
+                sent=1
+                break
+              fi
+              echo "SMTP attempt ${attempt}/3 failed for \"$filename\""
+              if [ $attempt -lt 3 ]; then
+                sleep 15
+              fi
+            done
+            if [ $sent -ne 1 ]; then
+              echo "Failed to send \"$filename\" after 3 attempts"
+              send_failed=1
+            fi
           done < <(find "$output" -type f -name "*.${ext,,}" -print0)
+          if [ $send_failed -ne 0 ]; then
+            exit 1
+          fi
           echo "All jobs done"
       - name: Storing Ebook
-        if: ${{ success() && steps.convert.outputs.has_ebooks == 'true' }}
+        if: ${{ !cancelled() && steps.convert.outputs.has_ebooks == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: Calibre-News-Delivery

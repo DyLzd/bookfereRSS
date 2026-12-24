@@ -27,7 +27,16 @@ _MALFORMED_PREFIX_RE = re.compile(
 _GNN_SN_RE = re.compile(r'(?:^|&)sn=(\d+)(?:&|$)')
 _GNN_DATE_RE = re.compile(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日')
 _TAIPEI_TZ = timezone(timedelta(hours=8))
+_ROLLBACK_CUTOFF_HOUR = 9  # 北京时间 00:00-08:59 视为前一日定时任务延迟跨天，自动回溯抓取前一天新闻
 _NO_ARTICLES_MARKER = '[GNN_NO_ARTICLES_TODAY]'
+
+
+def _resolve_target_date(now=None):
+    """按 UTC+8 确定目标抓取日期；凌晨 00:00-08:59 自动回溯至前一天以兜底定时队列跨午夜延迟。"""
+    current = now.astimezone(_TAIPEI_TZ) if now is not None else datetime.now(_TAIPEI_TZ)
+    rolled_back = current.hour < _ROLLBACK_CUTOFF_HOUR
+    target = current.date() - timedelta(days=1) if rolled_back else current.date()
+    return target, rolled_back, current
 
 
 def _parse_gnn_month_day(text):
@@ -1064,9 +1073,16 @@ class GNN_ACGN(BasicNewsRecipe):
                 return title, link['href']
         return None, None
 
-    # 自定义解析索引页面，按 UTC+8 当天自然日提取文章列表
+    # 自定义解析索引页面，按 UTC+8 当天自然日提取文章列表（凌晨跨天自动回溯前一日）
     def parse_index(self):
-        target = self.target_date or datetime.now(_TAIPEI_TZ).date()
+        if self.target_date is not None:
+            target = self.target_date
+        else:
+            target, rolled_back, current = _resolve_target_date()
+            if rolled_back:
+                self.log('Run time %s UTC+8 is before %02d:00; rolling back target date to %s' % (
+                    current.strftime('%Y-%m-%d %H:%M'), _ROLLBACK_CUTOFF_HOUR, target.isoformat(),
+                ))
         target_md = (target.month, target.day)
         feeds_data = []
         parsed_any_date_header = False
